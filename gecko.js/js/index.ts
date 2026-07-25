@@ -81,7 +81,7 @@ export interface GeckoOptions {
    * any other context and is forced to id="screen" (the engine's hardcoded GL
    * target selector); WebRender presents through an overlaid #glout canvas.
    */
-  canvas: HTMLCanvasElement;
+  canvas: HTMLCanvasElement | OffscreenCanvas;
   width?: number;
   height?: number;
   /** Extra engine env vars (e.g. MOZ_LOG, GECKO_WASMJIT, GECKO_STYLO_THREADS). */
@@ -114,6 +114,17 @@ export interface GeckoOptions {
   printErr?: (s: string) => void;
   /** Forward mouse/keyboard/wheel from the canvas to the engine (default true). */
   forwardInput?: boolean;
+  /**
+   * Flocker embedding target. Gecko uploads each software-Skia BGRA frame
+   * directly into this texture on the embedder's shared Dawn device. Graphite
+   * composites the texture, so no browser canvas context is created.
+   */
+  flockerWebGpu?: {
+    device: GPUDevice;
+    queue: GPUQueue;
+    texture: GPUTexture;
+    onFrame?: (texture: GPUTexture) => void;
+  };
 }
 
 // ---- command struct (mirror embed-xul.cpp XulCmd) -------------------------
@@ -152,13 +163,23 @@ type GeckoFactory = (opts: Record<string, unknown>) => Promise<GeckoModule>;
 // (asset/source) and run from Blob URLs, so nothing has to be served for them.
 const toBlobUrl = (src: string) => URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
 let _geckoUrl: string | undefined;
-const geckoBlobUrl = () => (_geckoUrl ??= toBlobUrl(geckoSource));
+const geckoBlobUrl = () =>
+  (_geckoUrl ??= toBlobUrl(
+    `${geckoSource}\n;globalThis.createGecko = createGecko;`,
+  ));
 
 let _engine: Promise<GeckoFactory> | undefined;
 function loadEngine(): Promise<GeckoFactory> {
   return (_engine ??= new Promise<GeckoFactory>((resolve, reject) => {
     const have = (globalThis as Record<string, unknown>).createGecko as GeckoFactory | undefined;
     if (have) return resolve(have);
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      import(/* webpackIgnore: true */ geckoBlobUrl()).then(() => {
+        const f = (globalThis as Record<string, unknown>).createGecko as GeckoFactory | undefined;
+        f ? resolve(f) : reject(new Error('gecko.js: worker engine evaluated but createGecko is missing'));
+      }, reject);
+      return;
+    }
     const s = document.createElement('script');
     s.src = geckoBlobUrl(); s.async = true;
     s.onload = () => {
@@ -179,8 +200,9 @@ interface Cmd {
 
 export class Gecko {
   private opts: GeckoOptions;
-  private canvas: HTMLCanvasElement;
-  private ctx: CanvasRenderingContext2D | null = null;
+  private canvas: HTMLCanvasElement | OffscreenCanvas;
+  private ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
+  private flockerWebGpu: GeckoOptions['flockerWebGpu'];
   private gpu = false;
   private W: number;
   private H: number;
@@ -210,6 +232,7 @@ export class Gecko {
     this.H = opts.height ?? this.canvas.height ?? 600;
     this.canvas.width = this.W;
     this.canvas.height = this.H;
+    this.flockerWebGpu = opts.flockerWebGpu;
     this.gpu = !!this.opts.env?.GECKO_GPU;
     if (this.gpu) {
       // GPU mode: the engine creates a WebGL2 compositor context on this canvas
@@ -218,8 +241,12 @@ export class Gecko {
       // page must NOT grab a 2D context here (doing so makes the engine's
       // emscripten_webgl_create_context("#screen") fail -> WebRenderAPI::Create
       // dereferences a null GL context and traps). There's no software blit.
+      if (typeof HTMLCanvasElement === 'undefined' ||
+          !(this.canvas instanceof HTMLCanvasElement)) {
+        throw new Error('gecko.js: GECKO_GPU requires an HTMLCanvasElement');
+      }
       if (this.canvas.id !== 'screen') this.canvas.id = 'screen';
-    } else {
+    } else if (!this.flockerWebGpu) {
       const ctx = this.canvas.getContext('2d');
       if (!ctx) throw new Error('gecko.js: canvas already has a non-2d context');
       this.ctx = ctx;
@@ -390,6 +417,50 @@ export class Gecko {
     await this.run({ op: OP_PAINT });
   }
 
+  /** Replace the shared output texture after an embedder resize. */
+  setFlockerWebGpuTexture(texture: GPUTexture): void {
+    if (!this.flockerWebGpu) {
+      throw new Error('gecko.js: no Flocker WebGPU target was configured');
+    }
+    this.flockerWebGpu.texture = texture;
+  }
+
+  /** Forward a normalized Flocker pointer event into Gecko. */
+  pointer(event: {
+    phase: number; x: number; y: number; button?: number; buttons?: number;
+    modifiers?: number; clickCount?: number;
+  }): void {
+    const evType = event.phase === 1 ? 1 : event.phase === 3 ? 2 : 0;
+    void this.run({
+      op: OP_MOUSE,
+      evType,
+      x: Math.round(event.x),
+      y: Math.round(event.y),
+      button: event.button ?? 0,
+      buttons: event.buttons ?? 0,
+      clickCount: event.clickCount ?? (event.phase === 1 ? 1 : 0),
+      modifiers: event.modifiers ?? 0,
+    });
+  }
+
+  /** Forward a Flocker wheel event into Gecko. */
+  wheel(event: { x: number; y: number; deltaX: number; deltaY: number; modifiers?: number }): void {
+    void this.run({ op: OP_WHEEL, ...event });
+  }
+
+  /** Forward a normalized Flocker key event into Gecko. */
+  key(event: { phase: number; logicalKey: string; keyCode?: number; modifiers?: number }): void {
+    const key = event.logicalKey || '';
+    void this.run({
+      op: OP_KEY,
+      evType: event.phase === 2 ? 1 : 0,
+      key,
+      keyCode: event.keyCode ?? 0,
+      charCode: key.length === 1 ? key.codePointAt(0) : 0,
+      modifiers: event.modifiers ?? 0,
+    });
+  }
+
   /** Evaluate JS in the chrome context; returns the stringified result. */
   async evalChrome(js: string): Promise<string> {
     const r = await this.run({ op: OP_EVAL, url: js });
@@ -477,7 +548,8 @@ export class Gecko {
     const n = this.blit();
     if (item.op === OP_MOUSE) {
       const ck = i32()[(this.cmd + CURSOR) >> 2];
-      this.canvas.style.cursor = CURSORS[ck] || 'auto';
+      const style = (this.canvas as HTMLCanvasElement).style;
+      if (style) style.cursor = CURSORS[ck] || 'auto';
     }
     return n;
   }
@@ -490,8 +562,20 @@ export class Gecko {
     // GPU mode: WebRender already presented the main scene to #glout; the result
     // buffer (if any) is the popup overlay. Draw it on the 2D overlay above #glout.
     if (this.gpu) { this.drawPopupOverlay(resPtr, len); return 0; }
-    if (!this.ctx) return 0;
     if (!resPtr || !len) return 0;
+    if (this.flockerWebGpu) {
+      const byteLength = this.W * this.H * 4;
+      if (resPtr + byteLength > u8.buffer.byteLength || len < byteLength) return 0;
+      this.flockerWebGpu.queue.writeTexture(
+        { texture: this.flockerWebGpu.texture },
+        u8.subarray(resPtr, resPtr + byteLength) as Uint8Array<ArrayBuffer>,
+        { bytesPerRow: this.W * 4, rowsPerImage: this.H },
+        { width: this.W, height: this.H, depthOrArrayLayers: 1 },
+      );
+      this.flockerWebGpu.onFrame?.(this.flockerWebGpu.texture);
+      return this.W * this.H;
+    }
+    if (!this.ctx) return 0;
     if (!this.blitImg) {
       this.blitImg = this.ctx.createImageData(this.W, this.H);
       this.blitDst32 = new Uint32Array(this.blitImg.data.buffer);
@@ -590,7 +674,7 @@ export class Gecko {
   // only add a transparent popup overlay above it, inside a relative wrapper so the
   // overlay tracks the canvas box at whatever size the embedder picks (and resize()).
   private setupGpuPresent(): void {
-    const c = this.canvas;
+    const c = this.canvas as HTMLCanvasElement;
     let wrap = c.parentElement;
     if (!wrap || wrap.dataset.libxulGlwrap !== '1') {
       wrap = document.createElement('div');
@@ -623,7 +707,7 @@ export class Gecko {
   // Set every surface to the real pixel size (no CSS down/upscaling): the wrapper box,
   // the #screen box, and the popup overlay's backing AND css all equal W*H.
   private syncGpuSize(): void {
-    const c = this.canvas;
+    const c = this.canvas as HTMLCanvasElement;
     const wrap = c.parentElement;
     if (wrap && wrap.dataset.libxulGlwrap === '1') {
       wrap.style.width = this.W + 'px';
@@ -649,7 +733,7 @@ export class Gecko {
   }
 
   private xy(e: MouseEvent | WheelEvent): { x: number; y: number } {
-    const r = this.canvas.getBoundingClientRect();
+    const r = (this.canvas as HTMLCanvasElement).getBoundingClientRect();
     return {
       x: Math.round((e.clientX - r.left) * (this.W / r.width)),
       y: Math.round((e.clientY - r.top) * (this.H / r.height)),
@@ -657,6 +741,10 @@ export class Gecko {
   }
 
   private attachInput(): void {
+    if (typeof HTMLCanvasElement === 'undefined' ||
+        !(this.canvas instanceof HTMLCanvasElement)) {
+      throw new Error('gecko.js: OffscreenCanvas embedding requires forwardInput: false');
+    }
     const c = this.canvas;
     const on = <K extends keyof HTMLElementEventMap>(t: K, h: (e: HTMLElementEventMap[K]) => void) => {
       c.addEventListener(t, h as EventListener);

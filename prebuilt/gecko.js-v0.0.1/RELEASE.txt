@@ -1,0 +1,5 @@
+gecko.js — embeddable Gecko (the Firefox engine) compiled to WebAssembly (emscripten 6.0.1).
+The ESM bundle (dist/gecko.js) inlines the glue + gecko.data; consumers serve only the wasm
+(dist/gecko.wasm or, in this release build, dist/gecko.wasm.zst — decompressed in-browser).
+Must be served cross-origin-isolated (COOP: same-origin + COEP: require-corp) for SharedArrayBuffer.
+See README / the embed-demo for usage: `new Gecko({ canvas, wispUrl }); await g.init(); g.load(url)`.

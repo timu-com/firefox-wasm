@@ -58,3 +58,8 @@ demo/chrome/public/chrome-assets.json
 
 # node deps (also as symlinks, e.g. a demo's node_modules)
 node_modules
+
+# Flocker vendors the pinned upstream release payload separately from the
+# regenerable local build trees above.
+!/prebuilt/
+!/prebuilt/**
