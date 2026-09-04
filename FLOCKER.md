@@ -33,5 +33,5 @@ The Firefox front-end is loaded from the upstream `chrome-assets.tar.zst` by
 inside the guest.
 
 Gecko's WasmFS socket backend reaches the network through the same-origin WISP
-endpoint at `/wisp/`. `scripts/serve-web.mjs` hosts that endpoint alongside the
+endpoint at `/wisp/`. `flocker_os/hosts/browser/serve-web.mjs` hosts that endpoint alongside the
 COOP/COEP-enabled static files.
